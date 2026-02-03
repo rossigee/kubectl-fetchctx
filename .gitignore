@@ -1,0 +1,17 @@
+# Binaries
+bin/
+kubectl-fetchctx
+
+# Test binary
+*.test
+
+# Output
+*.out
+
+# Go
+vendor/
+go.work
+
+# Editor
+**/*.swp
+.DS_Store
