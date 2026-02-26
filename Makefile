@@ -1,4 +1,4 @@
-.PHONY: all build install clean test lint
+.PHONY: all build install uninstall clean test lint
 
 BIN = bin/kubectl-fetchctx
 
@@ -13,8 +13,11 @@ install: build
 	cp $(BIN) ~/bin/kubectl-fetchctx
 	chmod +x ~/bin/kubectl-fetchctx
 
+uninstall:
+	rm -f ~/bin/kubectl-fetchctx
+
 clean:
-	rm -rf bin ~/bin/kubectl-fetchctx
+	rm -rf bin
 
 test:
 	go test ./... -v

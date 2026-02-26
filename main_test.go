@@ -34,7 +34,12 @@ func TestRenameConfig(t *testing.T) {
 	}
 
 	// Run renameConfig
-	if err := renameConfig(tmpFile, "my-cluster"); err != nil {
+	opts := renameOptions{
+		cluster:    "my-cluster",
+		userPrefix: "kubernetes-admin@",
+		namespace:  "",
+	}
+	if err := renameConfig(tmpFile, opts); err != nil {
 		t.Fatalf("renameConfig failed: %v", err)
 	}
 
@@ -129,7 +134,9 @@ func TestDeleteResources(t *testing.T) {
 	}
 
 	// Delete resources for test-cluster
-	deleteResources(tmpFile, "test-cluster")
+	if err := deleteResources(tmpFile, "test-cluster", "kubernetes-admin@"); err != nil {
+		t.Fatalf("deleteResources failed: %v", err)
+	}
 
 	// Load and verify
 	result, err := clientcmd.LoadFromFile(tmpFile)
@@ -258,5 +265,139 @@ func TestCopyFile(t *testing.T) {
 	// Test copy nonexistent file
 	if err := copyFile("/nonexistent/file", dstFile); err == nil {
 		t.Error("copyFile should fail for nonexistent source")
+	}
+}
+
+func TestKubeconfigPath(t *testing.T) {
+	t.Run("respects KUBECONFIG env var", func(t *testing.T) {
+		t.Setenv("KUBECONFIG", "/custom/path/config")
+		got, err := kubeconfigPath()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got != "/custom/path/config" {
+			t.Errorf("got %q, want /custom/path/config", got)
+		}
+	})
+
+	t.Run("uses first path from colon-separated KUBECONFIG", func(t *testing.T) {
+		t.Setenv("KUBECONFIG", "/first/config:/second/config")
+		got, err := kubeconfigPath()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got != "/first/config" {
+			t.Errorf("got %q, want /first/config", got)
+		}
+	})
+
+	t.Run("falls back to ~/.kube/config", func(t *testing.T) {
+		t.Setenv("KUBECONFIG", "")
+		got, err := kubeconfigPath()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got == "" {
+			t.Error("expected non-empty path")
+		}
+	})
+}
+
+func TestSortedKeys(t *testing.T) {
+	t.Run("returns sorted keys", func(t *testing.T) {
+		m := map[string]int{"z": 1, "a": 2, "m": 3}
+		keys := sortedKeys(m)
+		if len(keys) != 3 {
+			t.Errorf("got %d keys, want 3", len(keys))
+		}
+		if keys[0] != "a" || keys[1] != "m" || keys[2] != "z" {
+			t.Errorf("got %v, want [a m z]", keys)
+		}
+	})
+
+	t.Run("handles empty map", func(t *testing.T) {
+		m := map[string]int{}
+		keys := sortedKeys(m)
+		if len(keys) != 0 {
+			t.Errorf("got %d keys, want 0", len(keys))
+		}
+	})
+
+	t.Run("handles single entry", func(t *testing.T) {
+		m := map[string]string{"only": "value"}
+		keys := sortedKeys(m)
+		if len(keys) != 1 || keys[0] != "only" {
+			t.Errorf("got %v, want [only]", keys)
+		}
+	})
+}
+
+func TestShowContext(t *testing.T) {
+	tmpDir := t.TempDir()
+	tmpFile := filepath.Join(tmpDir, "kubeconfig")
+
+	cfg := clientcmdapi.NewConfig()
+	cfg.Clusters["my-cluster"] = &clientcmdapi.Cluster{
+		Server: "https://10.0.0.1:6443",
+	}
+	cfg.AuthInfos["kubernetes-admin@my-cluster"] = &clientcmdapi.AuthInfo{
+		ClientCertificateData: []byte("fake-cert"),
+	}
+	cfg.Contexts["kubernetes-admin@my-cluster"] = &clientcmdapi.Context{
+		Cluster:   "my-cluster",
+		AuthInfo:  "kubernetes-admin@my-cluster",
+		Namespace: "default",
+	}
+	cfg.CurrentContext = "kubernetes-admin@my-cluster"
+
+	if err := clientcmd.WriteToFile(*cfg, tmpFile); err != nil {
+		t.Fatalf("failed to write test config: %v", err)
+	}
+
+	t.Run("shows context with namespace", func(t *testing.T) {
+		showContext(tmpFile, "my-cluster", "kubernetes-admin@")
+	})
+
+	t.Run("handles missing config file", func(t *testing.T) {
+		showContext("/nonexistent/path", "my-cluster", "kubernetes-admin@")
+	})
+
+	t.Run("handles missing context", func(t *testing.T) {
+		showContext(tmpFile, "nonexistent-cluster", "kubernetes-admin@")
+	})
+}
+
+func TestSetCurrentContext(t *testing.T) {
+	tmpDir := t.TempDir()
+	tmpFile := filepath.Join(tmpDir, "kubeconfig")
+
+	cfg := clientcmdapi.NewConfig()
+	cfg.Clusters["my-cluster"] = &clientcmdapi.Cluster{
+		Server: "https://10.0.0.1:6443",
+	}
+	cfg.AuthInfos["kubernetes-admin@my-cluster"] = &clientcmdapi.AuthInfo{}
+	cfg.Contexts["kubernetes-admin@my-cluster"] = &clientcmdapi.Context{
+		Cluster:  "my-cluster",
+		AuthInfo: "kubernetes-admin@my-cluster",
+	}
+
+	if err := clientcmd.WriteToFile(*cfg, tmpFile); err != nil {
+		t.Fatalf("failed to write test config: %v", err)
+	}
+
+	if err := setCurrentContext(tmpFile, "kubernetes-admin@my-cluster"); err != nil {
+		t.Fatalf("setCurrentContext failed: %v", err)
+	}
+
+	result, err := clientcmd.LoadFromFile(tmpFile)
+	if err != nil {
+		t.Fatalf("failed to load config: %v", err)
+	}
+	if result.CurrentContext != "kubernetes-admin@my-cluster" {
+		t.Errorf("current-context = %q, want kubernetes-admin@my-cluster", result.CurrentContext)
+	}
+
+	if err := setCurrentContext(tmpFile, "nonexistent"); err == nil {
+		t.Error("expected error for nonexistent context")
 	}
 }

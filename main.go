@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"io"
@@ -8,50 +9,131 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"time"
 
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 )
 
-var verbose bool
+var (
+	verbose     bool
+	version     = "dev"
+	sshUser     string
+	sshPort     string
+	sshKey      string
+	remotePath  string
+	userPrefix  string
+	setCurrent  bool
+	yesConfirm  bool
+	keepBackups int
+)
+
+type fetchOptions struct {
+	host       string
+	remotePath string
+	sshUser    string
+	sshPort    string
+	sshKey     string
+}
+
+type renameOptions struct {
+	cluster    string
+	userPrefix string
+	namespace  string
+}
 
 func main() {
 	hostname := flag.String("hostname", "", "K8s hostname (req)")
 	clusterName := flag.String("cluster", "", "Cluster name (req)")
 	dryRun := flag.Bool("dry-run", false, "Preview changes")
+	showVersion := flag.Bool("version", false, "Print version and exit")
+	flag.StringVar(&sshUser, "ssh-user", "", "SSH user (default: current user)")
+	flag.StringVar(&sshPort, "ssh-port", "", "SSH port (default: 22)")
+	flag.StringVar(&sshKey, "ssh-key", "", "SSH private key path")
+	flag.StringVar(&remotePath, "remote-path", "/etc/kubernetes/admin.conf", "Remote kubeconfig path")
+	flag.StringVar(&userPrefix, "user-prefix", "kubernetes-admin@", "User name prefix")
+	namespace := flag.String("namespace", "", "Default namespace for context")
+	flag.BoolVar(&setCurrent, "set-current", false, "Switch to new context after merge")
+	flag.BoolVar(&yesConfirm, "yes", false, "Skip confirmation prompt")
+	flag.IntVar(&keepBackups, "keep-backups", 0, "Number of backups to keep (0=all)")
 	flag.BoolVar(&verbose, "verbose", false, "Info logs")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Printf("kubectl-fetchctx %s\n", version)
+		os.Exit(0)
+	}
 
 	if *hostname == "" || *clusterName == "" {
 		log.Fatal("Usage: kubectl fetchctx --hostname=host --cluster=foo [--dry-run]")
 	}
 
-	kubeconfig := filepath.Join(os.Getenv("HOME"), ".kube", "config")
-	tmpConfig := filepath.Join(os.TempDir(), *clusterName+"-kubeconfig")
+	if !*dryRun && !yesConfirm {
+		fmt.Printf("Fetch and merge context for cluster %q from %s? [y/N]: ", *clusterName, *hostname)
+		var response string
+		if _, err := fmt.Scanln(&response); err != nil || (response != "y" && response != "Y") {
+			fmt.Println("Aborted.")
+			os.Exit(0)
+		}
+	}
 
-	// 1. Backup
-	bak := kubeconfig + ".bak-" + time.Now().Format("20060102-150405")
-	if err := copyFile(kubeconfig, bak); err != nil {
-		log.Printf("WARN: backup %v", err)
-	} else if verbose {
-		log.Printf("INFO: backup %s", bak)
+	kubeconfig, err := kubeconfigPath()
+	if err != nil {
+		log.Fatalf("get kubeconfig path: %v", err)
+	}
+
+	// Cleanup old backups
+	if !*dryRun && keepBackups > 0 {
+		cleanupBackups(kubeconfig, keepBackups)
+	}
+
+	// Use a non-predictable temp file path to avoid collisions
+	tmpFile, err := os.CreateTemp("", *clusterName+"-kubeconfig-*")
+	if err != nil {
+		log.Fatalf("create temp file: %v", err)
+	}
+	tmpFile.Close()
+	tmpConfig := tmpFile.Name()
+
+	// 1. Backup (skip on dry-run — no side effects)
+	if !*dryRun {
+		bak := kubeconfig + ".bak-" + time.Now().Format("20060102-150405")
+		if err := copyFile(kubeconfig, bak); err != nil {
+			log.Printf("WARN: backup: %v", err)
+		} else if verbose {
+			log.Printf("INFO: backup %s", bak)
+		}
 	}
 
 	// 2. Fetch remote
-	if err := fetchRemote(*hostname, tmpConfig); err != nil {
+	remoteOpts := fetchOptions{
+		host:       *hostname,
+		remotePath: remotePath,
+		sshUser:    sshUser,
+		sshPort:    sshPort,
+		sshKey:     sshKey,
+	}
+	if err := fetchRemote(tmpConfig, remoteOpts); err != nil {
 		log.Fatal(err)
 	}
 	defer os.Remove(tmpConfig)
 
 	// 3. Rename sections
-	if err := renameConfig(tmpConfig, *clusterName); err != nil {
+	renameOpts := renameOptions{
+		cluster:    *clusterName,
+		userPrefix: userPrefix,
+		namespace:  *namespace,
+	}
+	if err := renameConfig(tmpConfig, renameOpts); err != nil {
 		log.Fatal(err)
 	}
 
-	// 4. Conflict
+	// 4. Remove conflicting entries
 	if hasCluster(kubeconfig, *clusterName) {
-		deleteResources(kubeconfig, *clusterName)
+		if err := deleteResources(kubeconfig, *clusterName, userPrefix); err != nil {
+			log.Fatalf("remove existing cluster %s: %v", *clusterName, err)
+		}
 	}
 
 	// 5. Merge
@@ -61,30 +143,75 @@ func main() {
 	}
 
 	if *dryRun {
-		fmt.Println("Dry-run diff:")
-		cmd := exec.Command("diff", kubeconfig, newConfig)
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		cmd.Run()
+		showDryRunDiff(kubeconfig, newConfig)
 		os.Remove(newConfig)
 	} else {
-		os.Rename(kubeconfig, kubeconfig+".prev")
-		os.Rename(newConfig, kubeconfig)
+		if err := os.Rename(kubeconfig, kubeconfig+".prev"); err != nil {
+			log.Fatalf("rename current config: %v", err)
+		}
+		if err := os.Rename(newConfig, kubeconfig); err != nil {
+			if rerr := os.Rename(kubeconfig+".prev", kubeconfig); rerr != nil {
+				log.Printf("ERROR: failed to restore config: %v", rerr)
+			}
+			log.Fatalf("rename new config: %v", err)
+		}
 		fmt.Printf("Merged %s\n", *clusterName)
-	}
 
-	// 6. Show added context
-	showContext(kubeconfig, *clusterName)
+		// 6. Show added context
+		showContext(kubeconfig, *clusterName, userPrefix)
+
+		// 7. Set current context if requested
+		if setCurrent {
+			if err := setCurrentContext(kubeconfig, userPrefix+*clusterName); err != nil {
+				log.Printf("WARN: set current context: %v", err)
+			} else {
+				fmt.Printf("Switched to context %q\n", userPrefix+*clusterName)
+			}
+		}
+	}
 }
 
-func showContext(configPath, cluster string) {
+// kubeconfigPath returns the kubeconfig path, respecting $KUBECONFIG then ~/.kube/config.
+func kubeconfigPath() (string, error) {
+	if kc := os.Getenv("KUBECONFIG"); kc != "" {
+		paths := filepath.SplitList(kc)
+		if len(paths) > 0 && paths[0] != "" {
+			return paths[0], nil
+		}
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("get home dir: %w", err)
+	}
+	return filepath.Join(home, ".kube", "config"), nil
+}
+
+// showDryRunDiff shows a diff between original and merged config if diff is available.
+func showDryRunDiff(original, merged string) {
+	diffPath, err := exec.LookPath("diff")
+	if err != nil {
+		fmt.Printf("(diff not available; merged config written to %s)\n", merged)
+		return
+	}
+	fmt.Println("Dry-run diff:")
+	cmd := exec.Command(diffPath, original, merged)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		if exitErr, ok := err.(*exec.ExitError); !ok || exitErr.ExitCode() > 1 {
+			log.Printf("WARN: diff: %v", err)
+		}
+	}
+}
+
+func showContext(configPath, cluster, userPrefix string) {
 	cfg, err := clientcmd.LoadFromFile(configPath)
 	if err != nil {
 		log.Printf("WARN: load config to show context: %v", err)
 		return
 	}
 
-	contextName := "kubernetes-admin@" + cluster
+	contextName := userPrefix + cluster
 	if ctx, ok := cfg.Contexts[contextName]; ok {
 		fmt.Printf("Added context: %s\n", contextName)
 		fmt.Printf("  Cluster:   %s\n", ctx.Cluster)
@@ -97,22 +224,36 @@ func showContext(configPath, cluster string) {
 	}
 }
 
-func fetchRemote(host, tmp string) error {
+func fetchRemote(tmp string, opts fetchOptions) error {
 	if verbose {
-		log.Printf("INFO: fetch %s → %s", host, tmp)
+		log.Printf("INFO: fetch %s:%s → %s", opts.host, opts.remotePath, tmp)
 	}
-	cmd := exec.Command("ssh", host, "sudo cat /etc/kubernetes/admin.conf")
+
+	args := []string{}
+	if opts.sshUser != "" {
+		args = append(args, "-l", opts.sshUser)
+	}
+	if opts.sshPort != "" {
+		args = append(args, "-p", opts.sshPort)
+	}
+	if opts.sshKey != "" {
+		args = append(args, "-i", opts.sshKey)
+	}
+	args = append(args, opts.host, "sudo cat "+opts.remotePath)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ssh", args...)
 	out, err := cmd.Output()
 	if err != nil {
-		log.Printf("FATAL: ssh fetch %s: %v", host, err)
-		return err
+		return fmt.Errorf("ssh fetch %s: %w", opts.host, err)
 	}
 	return os.WriteFile(tmp, out, 0600)
 }
 
-func renameConfig(tmp, cluster string) error {
+func renameConfig(tmp string, opts renameOptions) error {
 	if verbose {
-		log.Printf("INFO: rename config for cluster %s", cluster)
+		log.Printf("INFO: rename config for cluster %s", opts.cluster)
 	}
 
 	cfg, err := clientcmd.LoadFromFile(tmp)
@@ -120,43 +261,50 @@ func renameConfig(tmp, cluster string) error {
 		return fmt.Errorf("load config: %w", err)
 	}
 
-	newClusterName := cluster
-	newUserName := "kubernetes-admin@" + cluster
-	newContextName := "kubernetes-admin@" + cluster
+	newClusterName := opts.cluster
+	newUserName := opts.userPrefix + opts.cluster
+	newContextName := opts.userPrefix + opts.cluster
 
-	// Rename cluster (there's typically one: "kubernetes")
 	newClusters := make(map[string]*clientcmdapi.Cluster)
-	for _, clusterData := range cfg.Clusters {
-		newClusters[newClusterName] = clusterData
-		break // Take only the first cluster
+	if len(cfg.Clusters) > 0 {
+		newClusters[newClusterName] = cfg.Clusters[sortedKeys(cfg.Clusters)[0]]
 	}
 	cfg.Clusters = newClusters
 
-	// Rename user (there's typically one: "kubernetes-admin")
 	newAuthInfos := make(map[string]*clientcmdapi.AuthInfo)
-	for _, authInfo := range cfg.AuthInfos {
-		newAuthInfos[newUserName] = authInfo
-		break // Take only the first user
+	if len(cfg.AuthInfos) > 0 {
+		newAuthInfos[newUserName] = cfg.AuthInfos[sortedKeys(cfg.AuthInfos)[0]]
 	}
 	cfg.AuthInfos = newAuthInfos
 
-	// Rename context and update references
 	newContexts := make(map[string]*clientcmdapi.Context)
-	for _, ctx := range cfg.Contexts {
+	if len(cfg.Contexts) > 0 {
+		ctx := cfg.Contexts[sortedKeys(cfg.Contexts)[0]]
 		ctx.Cluster = newClusterName
 		ctx.AuthInfo = newUserName
+		if opts.namespace != "" {
+			ctx.Namespace = opts.namespace
+		}
 		newContexts[newContextName] = ctx
-		break // Take only the first context
 	}
 	cfg.Contexts = newContexts
 
-	// Update current-context
 	cfg.CurrentContext = newContextName
 
 	if err := clientcmd.WriteToFile(*cfg, tmp); err != nil {
 		return fmt.Errorf("write renamed config: %w", err)
 	}
 	return nil
+}
+
+// sortedKeys returns the keys of a map in sorted order.
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func hasCluster(configPath, cluster string) bool {
@@ -168,15 +316,14 @@ func hasCluster(configPath, cluster string) bool {
 	return exists
 }
 
-func deleteResources(configPath, cluster string) {
+func deleteResources(configPath, cluster, userPrefix string) error {
 	cfg, err := clientcmd.LoadFromFile(configPath)
 	if err != nil {
-		log.Printf("WARN: load config for deletion: %v", err)
-		return
+		return fmt.Errorf("load config for deletion: %w", err)
 	}
 
-	contextName := "kubernetes-admin@" + cluster
-	userName := "kubernetes-admin@" + cluster
+	contextName := userPrefix + cluster
+	userName := userPrefix + cluster
 
 	delete(cfg.Contexts, contextName)
 	delete(cfg.Clusters, cluster)
@@ -187,8 +334,9 @@ func deleteResources(configPath, cluster string) {
 	}
 
 	if err := clientcmd.WriteToFile(*cfg, configPath); err != nil {
-		log.Printf("WARN: write config after deletion: %v", err)
+		return fmt.Errorf("write config after deletion: %w", err)
 	}
+	return nil
 }
 
 func mergeConfigs(tmp, configPath, newConfig string) error {
@@ -196,7 +344,6 @@ func mergeConfigs(tmp, configPath, newConfig string) error {
 		log.Printf("INFO: merge %s + %s → %s", tmp, configPath, newConfig)
 	}
 
-	// Load both configs
 	tmpCfg, err := clientcmd.LoadFromFile(tmp)
 	if err != nil {
 		return fmt.Errorf("load tmp config: %w", err)
@@ -207,7 +354,6 @@ func mergeConfigs(tmp, configPath, newConfig string) error {
 		return fmt.Errorf("load main config: %w", err)
 	}
 
-	// Merge: add entries from tmpCfg into mainCfg
 	for name, cluster := range tmpCfg.Clusters {
 		mainCfg.Clusters[name] = cluster
 	}
@@ -218,10 +364,8 @@ func mergeConfigs(tmp, configPath, newConfig string) error {
 		mainCfg.Contexts[name] = ctx
 	}
 
-	// Write merged config
 	if err := clientcmd.WriteToFile(*mainCfg, newConfig); err != nil {
-		log.Printf("ERROR: write merged config %s: %v", newConfig, err)
-		return err
+		return fmt.Errorf("write merged config %s: %w", newConfig, err)
 	}
 	return nil
 }
@@ -232,23 +376,53 @@ func copyFile(src, dst string) error {
 	}
 	in, err := os.Open(src)
 	if err != nil {
-		log.Printf("ERROR: open %s: %v", src, err)
 		return err
 	}
 	defer in.Close()
 	out, err := os.Create(dst)
 	if err != nil {
-		log.Printf("ERROR: create %s: %v", dst, err)
 		return err
 	}
-	defer out.Close()
 	if _, err = io.Copy(out, in); err != nil {
-		log.Printf("ERROR: copy %s→%s: %v", src, dst, err)
+		out.Close()
 		return err
 	}
-	if err := out.Close(); err != nil {
-		log.Printf("ERROR: close %s: %v", dst, err)
-		return err
+	return out.Close()
+}
+
+func cleanupBackups(kubeconfig string, keep int) {
+	dir := filepath.Dir(kubeconfig)
+	pattern := filepath.Base(kubeconfig) + ".bak-*"
+	matches, err := filepath.Glob(filepath.Join(dir, pattern))
+	if err != nil {
+		log.Printf("WARN: list backups: %v", err)
+		return
+	}
+	if len(matches) <= keep {
+		return
+	}
+	sort.Strings(matches)
+	toDelete := matches[:len(matches)-keep]
+	for _, f := range toDelete {
+		if err := os.Remove(f); err != nil {
+			log.Printf("WARN: remove backup %s: %v", f, err)
+		} else if verbose {
+			log.Printf("INFO: removed backup %s", f)
+		}
+	}
+}
+
+func setCurrentContext(configPath, contextName string) error {
+	cfg, err := clientcmd.LoadFromFile(configPath)
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+	if _, ok := cfg.Contexts[contextName]; !ok {
+		return fmt.Errorf("context %q not found", contextName)
+	}
+	cfg.CurrentContext = contextName
+	if err := clientcmd.WriteToFile(*cfg, configPath); err != nil {
+		return fmt.Errorf("write config: %w", err)
 	}
 	return nil
 }

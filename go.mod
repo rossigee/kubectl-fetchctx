@@ -1,6 +1,6 @@
 module github.com/rossigee/kubectl-fetch-context
 
-go 1.25.6
+go 1.25.0
 
 require k8s.io/client-go v0.35.0
 
